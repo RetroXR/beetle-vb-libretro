@@ -2018,6 +2018,10 @@ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
    VB_V810->ResetTS(0);
 }
 
+/* Entries of a resampler's buffer a frame leaves behind once its samples are
+ * read: at most one sample's fraction plus the widest impulse. */
+#define BLIP_TAIL (blip_buffer_extra_ + 2)
+
 extern "C" int StateAction(StateMem *sm, int load, int data_only)
 {
    const v810_timestamp_t timestamp = VB_V810->v810_timestamp;
@@ -2042,6 +2046,43 @@ extern "C" int StateAction(StateMem *sm, int load, int data_only)
    ret &= VBINPUT_StateAction(sm, load, data_only);
    ret &= VIP_StateAction(sm, load, data_only);
    ret &= COMM_StateAction(sm, load, data_only);
+
+   /* The resampler's tail: what the last frame's samples left behind in each
+    * buffer, so a state loaded gives the audio the run it came from gave. */
+   {
+      uint64 blip_offset[2];
+      int32 blip_accum[2];
+      int32 blip_tail[2][BLIP_TAIL];
+      int y, i;
+
+      for (y = 0; y < 2; y++)
+      {
+         blip_offset[y] = sbuf[y].offset;
+         blip_accum[y]  = sbuf[y].reader_accum;
+         for (i = 0; i < BLIP_TAIL; i++)
+            blip_tail[y][i] = sbuf[y].buffer ? sbuf[y].buffer[i] : 0;
+      }
+
+      SFORMAT BlipRegs[] =
+      {
+         SFARRAY64N(blip_offset, 2, "offset"),
+         SFARRAY32N(blip_accum, 2, "reader_accum"),
+         SFARRAY32N(&blip_tail[0][0], 2 * BLIP_TAIL, "tail"),
+         SFEND
+      };
+
+      if (MDFNSS_StateAction(sm, load, data_only, BlipRegs, "BLIP", true) && load)
+      {
+         for (y = 0; y < 2; y++)
+         {
+            sbuf[y].offset       = blip_offset[y];
+            sbuf[y].reader_accum = blip_accum[y];
+            if (sbuf[y].buffer)
+               for (i = 0; i < BLIP_TAIL; i++)
+                  sbuf[y].buffer[i] = blip_tail[y][i];
+         }
+      }
+   }
 
    // Needed to recalculate next_*_ts since we don't bother storing their deltas in save states.
    if(load)
