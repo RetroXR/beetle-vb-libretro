@@ -5,9 +5,8 @@
  * ran, so no game saw the other end of a cable. Register behaviour here is the
  * Sacred Tech Scroll's (Guy Perfect), which agrees with Red Viper's.
  *
- * The bus is reached through RETRO_ENVIRONMENT_GET_LINK_INTERFACE, exactly as
- * libretro/RetroArch#19454 adds it to libretro.h; this fork's libretro-common
- * carries that block and there is no private header.
+ * The bus is reached through RETRO_ENVIRONMENT_GET_LINK_INTERFACE (version 1
+ * of the link interface in libretro.h).
  *
  * WHAT THE PORT IS. Two units and a clocked 8-bit exchange, the Game Boy's
  * serial port with one more wire. A unit writes the byte it will send to CDTR
@@ -31,17 +30,22 @@
  * ends can never disagree about it, and the unit that clocked holds C-Stat
  * until it has been told. Both then complete on the same tick.
  *
- * WHEN. Every message is stamped no earlier than the horizon this unit last
- * published, which is the promise that lets the other unit run without asking,
- * and is acted on when the receiver's own clock reaches the stamp, never when
- * it happens to arrive. The horizon is short (a quarter of a byte) while the
- * port is in use and long (ten times that) while it is idle, so two units that
- * are not talking cost each other fifty rendezvous a frame instead of five
- * hundred. The first byte after a silence leaves up to an idle horizon late;
- * no protocol notices 400 us. While the port is in use the stamp is a FIXED
- * distance ahead, so the other unit sees this one's own timing, 40 us later:
- * Mario's Tennis signals on COMCNT with pulses eight cycles wide and the other
- * unit polls for them, which only works if they arrive eight cycles wide. */
+ * WHEN. Every message is stamped no earlier than the promise this unit last
+ * published, and is acted on when the receiver's own clock reaches the stamp
+ * (its landing tick), never when it happens to arrive. The promise is short (a
+ * quarter of a byte) while the port is in use and long (ten times that) while
+ * it is idle, so two units that are not talking cost each other fifty
+ * rendezvous a frame instead of five hundred. The first byte after a silence
+ * leaves up to an idle promise late; no protocol notices 400 us. While the port
+ * is in use the stamp is a FIXED distance ahead, so the other unit sees this
+ * one's own timing, 40 us later: Mario's Tennis signals on COMCNT with pulses
+ * eight cycles wide and the other unit polls for them, which only works if they
+ * arrive eight cycles wide.
+ *
+ * SPAN. While the port is attached every retro_run covers exactly one VIP
+ * frame, 397824 cycles, ending by emulated time rather than at the VIP's frame
+ * start; the CPU never runs past a grant except to finish an instruction, and
+ * what it runs past the frame's end is carried into the next one. */
 
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +65,10 @@ extern retro_log_printf_t log_cb;
 /* The V810's 20 MHz, the unit every timestamp in this core counts in. */
 #define LINK_CLOCK_RATE ((uint64_t)20000000)
 
+/* One retro_run while attached: a VIP frame, 4 regions of 384 columns of 259
+ * cycles. */
+#define LINK_SPAN ((uint64_t)397824)
+
 /* Eight bits at 50 kHz. */
 #define XFER_TICKS ((uint64_t)3200)
 
@@ -72,13 +80,10 @@ extern retro_log_printf_t log_cb;
  * one packet a frame spends most of the frame on the idle grain. */
 #define FINE_HOLD (16 * XFER_TICKS)
 
-/* How many more times a unit says where its COMCNT stands once it has heard
- * from the other one. See `heard`. */
-#define ANNOUNCE_AGAIN 2
-
-/* A clocked unit answers within its own horizon, and this unit cannot run past
- * that horizon without being handed the answer. Only a message the bus dropped
- * is still unanswered this long after the byte should have finished. */
+/* A clocked unit answers within its own promise, so a reply lands within an
+ * idle grain of the clock. A unit that has not answered this long after the
+ * byte should have finished, counted in this unit's emulated time, is not
+ * there (its console held, say), and the byte ends against an idle line. */
 #define REPLY_TIMEOUT (4 * GRAIN_IDLE)
 
 #define MSG_SIZE  8
@@ -114,32 +119,36 @@ enum
 static const struct retro_link_interface *link_if;
 static struct retro_link_interface link_storage;
 static retro_link_port_t *link_port;
-static bool anchored;
-static unsigned peers;
-static int self_id;
+static uint32 peers;
+static int32 self_id;
 static bool trace;
+/* Inside retro_run, between the frame-start advance and the frame-end
+ * publish: the only time the port moves. */
+static bool in_frame;
+
+static const struct retro_link_port_info link_port_info =
+{
+   0, LINK_PROTOCOL, "Communication port", LINK_CLOCK_RATE, 2, 0, 0
+};
+static const struct retro_link_port_info *const link_ports[] =
+{
+   &link_port_info, NULL
+};
 
 /* This unit's place on the link timeline: link_base is where the CPU's
- * timestamp was last zero. The CPU's clock restarts every frame and after a
- * reset; this one never goes back. */
+ * timestamp was last zero. The CPU's clock restarts every frame; this one
+ * never goes back. edge is the tick of the current frame's start, and the
+ * frame ends a span later. */
 static uint64_t link_base;
 static uint64_t now;
-/* The tick of the next rendezvous, and the furthest horizon published so far.
- * Nothing this unit originates may be stamped before the second. */
+static uint64_t edge;
+/* How far the CPU may run (the grant, or the frame's end), the furthest
+ * promise published so far and the latest local tick published. Nothing this
+ * unit originates may be stamped before the promise. */
 static uint64_t limit;
 static uint64_t promised;
+static uint64_t published;
 static uint64_t fine_until;
-/* Whether the other unit has said anything since the cable last moved. Seating
- * a lead rebuilds the bus, and a message sent to a unit that has not rejoined
- * its timeline is dropped on the way -- for as long as that unit takes to run
- * its first frame, which is the host's business and can be any length. So this
- * unit repeats its COMCNT state at every rendezvous until the other one is
- * heard from, and a couple of times more: software reads that line within
- * milliseconds of power-on to find out whether it is the second unit switched
- * on (VUEngine, Elevated Speed), and a state said once into nothing would leave
- * both believing they were first. */
-static bool heard;
-static unsigned announce_left;
 
 /* CCR */
 static uint8 c_int_inh, c_clk_sel, c_stat;
@@ -241,18 +250,6 @@ static uint64_t grain(void)
 /* The tick to stamp something this unit originates now. */
 static uint64_t stamp(void)
 {
-   /* The first rendezvous anchors the origin the bus measures ticks from; a
-    * message sent before it lands in the peer's far future. Asking for where
-    * this unit already stands is granted as soon as the peer has got there. */
-   if (!anchored)
-   {
-      uint64_t safe = now + grain();
-      if (safe < promised)
-         safe = promised;
-      link_if->advance(link_port, now, safe, now, NULL);
-      promised = safe;
-      anchored = true;
-   }
    /* A fixed distance ahead while the port is in use, so what the other unit
     * sees is this unit's own timing, later: a COMCNT pulse eight cycles wide
     * arrives eight cycles wide. */
@@ -444,7 +441,6 @@ static void pump(void)
    {
       if (len == MSG_SIZE && buf[0] >= MSG_CC && buf[0] <= MSG_REPLY)
       {
-         heard = true;
          if (pend_count < PENDING_MAX)
          {
             unsigned at = (pend_head + pend_count) & PENDING_MASK;
@@ -482,46 +478,40 @@ static void refresh_peers(void)
    drop_pending();
    peer_cc = CC_WR | CC_SIG;
    said = false;
-   anchored = false;
-   heard = false;
-   announce_left = ANNOUNCE_AGAIN;
    if (xfer_state == XFER_CLOCKED)
       give_up();
    SAY("[vb-comm] %u unit(s) on the wire, this one is %d\n", count, id);
 }
 
-static void rendezvous(void)
+static uint64_t frame_end(void)
 {
-   uint64_t step, safe, grant;
+   return edge + LINK_SPAN;
+}
 
-   refresh_peers();
+/* Publish `local` and a promise a grain past `now`, ask for `request` (held to
+ * the promise and the frame's end) and run no further than the grant. */
+static void advance(uint64_t local, uint64_t request, uint32_t *wake)
+{
+   uint64_t safe = now + grain();
+   uint64_t grant;
 
-   step = grain();
-   safe = now + step;
+   if (local < published)
+      local = published;
    if (safe < promised)
       safe = promised;
-   /* No wake flags: the grant then depends on nothing but the ticks the two
-    * units have published. */
-   grant = link_if->advance(link_port, now, safe, now + step, NULL);
+   if (safe < local)
+      safe = local;
+   if (request > safe)
+      request = safe;
+   if (request > frame_end())
+      request = frame_end();
+   if (request < local)
+      request = local;
+
+   grant = link_if->advance(link_port, local, safe, request, wake);
    promised = safe;
-   anchored = true;
-   pump();
-
-   if (grant == RETRO_LINK_UNBOUNDED || grant <= now)
-      limit = now + step;       /* uncabled: look again a grain from now */
-   else
-      limit = grant;
-
-   if (cabled())
-   {
-      if (!heard || !said)
-         say_cc(true);
-      else if (announce_left > 0)
-      {
-         announce_left--;
-         say_cc(true);
-      }
-   }
+   published = local;
+   limit = (grant == RETRO_LINK_UNBOUNDED || grant > frame_end()) ? frame_end() : grant;
 }
 
 static void run_to(const v810_timestamp_t timestamp)
@@ -531,17 +521,31 @@ static void run_to(const v810_timestamp_t timestamp)
    if (t > now)
       now = t;
 
+   /* Outside retro_run (a load, a reset) nothing moves. */
+   if (!in_frame)
+      return;
+
    if (link_port)
    {
-      if (now >= limit)
-         rendezvous();
+      /* Stopped at (or an instruction past) the grant: the unit counts as
+       * standing at the grant, and asks again until the grant is ahead. */
+      while (now >= limit && limit < frame_end())
+      {
+         advance(limit, now + grain(), NULL);
+         pump();
+      }
       apply_due();
+      if (cabled() && !said)
+         say_cc(false);
       if (xfer_state == XFER_CLOCKED && now >= xfer_end + REPLY_TIMEOUT)
          give_up();
    }
 
    if ((xfer_state == XFER_LOCAL || xfer_state == XFER_RUNNING) && now >= xfer_end)
       complete();
+
+   if (link_port && now >= frame_end())
+      VB_ExitFrame();
 }
 
 static v810_timestamp_t next_event(const v810_timestamp_t timestamp)
@@ -594,6 +598,48 @@ void COMM_ResetTS(const v810_timestamp_t timestamp)
    link_base += (uint64_t)(timestamp > 0 ? timestamp : 0);
    if (now < link_base)
       now = link_base;
+}
+
+bool COMM_FixedSpan(void)
+{
+   return link_port != NULL;
+}
+
+void COMM_FrameStart(const v810_timestamp_t timestamp)
+{
+   uint32_t wake = RETRO_LINK_WAKE_NONE;
+   uint64_t t = link_base + (uint64_t)(timestamp > 0 ? timestamp : 0);
+
+   if (t > now)
+      now = t;
+   in_frame = true;
+
+   if (link_port)
+   {
+      /* Frame start: the port stands at the edge, whatever the last
+       * instruction of the frame before ran past it. */
+      advance(edge, now + grain(), &wake);
+      if (wake & (RETRO_LINK_WAKE_TOPOLOGY | RETRO_LINK_WAKE_DETACHED))
+         refresh_peers();
+      pump();
+   }
+
+   run_to(timestamp);
+   VB_SetEvent(VB_EVENT_COMM, next_event(timestamp));
+}
+
+void COMM_FrameEnd(void)
+{
+   in_frame = false;
+   if (!link_port)
+      return;
+
+   /* Frame-end publish: the port stands at the frame's end, asking nothing.
+    * What it makes receivable lands before the CPU's position and is applied
+    * as the next frame starts, right after the instruction that crossed. */
+   advance(frame_end(), frame_end(), NULL);
+   pump();
+   edge = frame_end();
 }
 
 uint8 COMM_Read(const v810_timestamp_t timestamp, uint32 A)
@@ -731,8 +777,12 @@ void COMM_Init(retro_environment_t env)
 
    trace = t && *t && *t != '0';
    memset(&link_storage, 0, sizeof(link_storage));
+   link_storage.interface_version = RETRO_LINK_INTERFACE_VERSION;
+   link_storage.ports = link_ports;
+   link_storage.flags = 0;
    link_if = NULL;
-   if (env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_storage))
+   if (env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_storage)
+         && link_storage.interface_version >= 1)
       link_if = &link_storage;
 }
 
@@ -741,20 +791,13 @@ void COMM_Start(void)
    if (!link_if || link_port)
       return;
    link_port = link_if->attach(0, LINK_PROTOCOL, LINK_CLOCK_RATE);
-   anchored = false;
    peers = 0;
+   self_id = -1;
    drop_pending();
    peer_cc = CC_WR | CC_SIG;
    said = false;
-   limit = now;
+   edge = published = promised = limit = now;
    exchanged = unanswered = 0;
-   /* Meet the bus before the first instruction runs. The game is loaded with
-    * the CPU's clock at zero and nothing scheduled for this port, and left
-    * alone the first rendezvous would be the guest's first touch of a link
-    * register -- too late for it to have been told where the other unit's
-    * COMCNT stands, which is the very thing software reads at power-on. */
-   if (link_port)
-      VB_SetEvent(VB_EVENT_COMM, 0);
    if (!link_port)
       SAY("[vb-comm] the frontend refused the port\n");
 }
@@ -774,27 +817,33 @@ void COMM_Stop(void)
    link_port = NULL;
    drop_pending();
    peers = 0;
-   anchored = false;
 }
 
-/* The port's half of a savestate. The registers are saved as they stand.
- * Anything stamped on the bus clock is saved as how far it lies from `now`,
- * never as a tick: that clock belongs to the session and never goes back, so
- * a state is loaded into a bus that has moved on. What is still on the wire,
- * not yet pumped into the inbox, is the frontend's to put back. */
+/* The port's half of a savestate: the registers, the link clock (where the
+ * CPU's timestamp is zero, the frame's edge, the promise, the grant, the last
+ * published tick), the membership as last seen and the inbox. The frontend
+ * restores the bus with it. A state from before link interface v1 held only
+ * distances from `now`; those are read against the clock as it stands. */
 int COMM_StateAction(StateMem *sm, int load, int data_only)
 {
    /* Static: the queue is too much for a stack that also holds the CPU's own
     * state action. Nothing here is reentrant. */
    static int64_t s_rel[PENDING_MAX];
+   static uint64_t s_tick[PENDING_MAX];
    static uint8 s_type[PENDING_MAX], s_flags[PENDING_MAX];
    static uint8 s_data[PENDING_MAX], s_cc[PENDING_MAX];
    int64_t end_rel = (xfer_state != XFER_IDLE && xfer_state != XFER_ARMED) ?
                      (int64_t)(xfer_end - now) : 0;
    int64_t fine_rel = fine_until > now ? (int64_t)(fine_until - now) : 0;
    uint8 present = 1;
+   uint8 v1 = 1;
    uint8 said_b = said;
    uint32 count = pend_count;
+   uint64_t s_link_base = link_base, s_now = now, s_edge = edge;
+   uint64_t s_limit = limit, s_promised = promised, s_published = published;
+   uint64_t s_fine = fine_until, s_xfer_end = xfer_end;
+   uint32 s_peers = peers;
+   int32 s_self = self_id;
    unsigned i;
 
    for (i = 0; i < PENDING_MAX; i++)
@@ -803,6 +852,7 @@ int COMM_StateAction(StateMem *sm, int load, int data_only)
       bool used = i < pend_count;
 
       s_rel[i] = used ? (int64_t)(pend_tick[at] - now) : 0;
+      s_tick[i] = used ? pend_tick[at] : 0;
       s_type[i] = used ? pend_type[at] : 0;
       s_flags[i] = used ? pend_flags[at] : 0;
       s_data[i] = used ? pend_data[at] : 0;
@@ -840,11 +890,24 @@ int COMM_StateAction(StateMem *sm, int load, int data_only)
          SFARRAYN(s_data, PENDING_MAX, "pend_data"),
          SFARRAYN(s_cc, PENDING_MAX, "pend_cc"),
          SFARRAY64N((uint64_t *)s_rel, PENDING_MAX, "pend_rel"),
+         /* Link interface v1 */
+         SFVARN(v1, "v1"),
+         SFVARN(s_link_base, "link_base"),
+         SFVARN(s_now, "now"),
+         SFVARN(s_edge, "edge"),
+         SFVARN(s_limit, "limit"),
+         SFVARN(s_promised, "promised"),
+         SFVARN(s_published, "published"),
+         SFVARN(s_fine, "fine_until"),
+         SFVARN(s_xfer_end, "xfer_end"),
+         SFVARN(s_peers, "peers"),
+         SFVARN(s_self, "self_id"),
+         SFARRAY64N(s_tick, PENDING_MAX, "pend_tick"),
          SFEND
       };
 
       if (load)
-         present = 0;
+         present = v1 = 0;
       if (!MDFNSS_StateAction(sm, load, data_only, StateRegs, "COMM", true))
          return 0;
    }
@@ -877,11 +940,31 @@ int COMM_StateAction(StateMem *sm, int load, int data_only)
          c_stat = 0;
       if (count > PENDING_MAX)
          count = PENDING_MAX;
+
+      if (v1)
+      {
+         link_base = s_link_base;
+         now = s_now;
+         edge = s_edge;
+         limit = s_limit;
+         promised = s_promised;
+         published = s_published;
+         fine_until = s_fine;
+         xfer_end = s_xfer_end;
+         peers = s_peers > 2 ? 0 : s_peers;
+         self_id = s_self;
+      }
+      else
+      {
+         xfer_end = now + end_rel;
+         fine_until = now + (fine_rel > 0 ? (uint64_t)fine_rel : 0);
+      }
+
       for (i = 0; i < count; i++)
       {
          if (s_type[i] < MSG_CC || s_type[i] > MSG_REPLY)
             break;
-         pend_tick[i] = now + s_rel[i];
+         pend_tick[i] = v1 ? s_tick[i] : now + s_rel[i];
          pend_type[i] = s_type[i];
          pend_flags[i] = s_flags[i];
          pend_data[i] = s_data[i];
@@ -890,11 +973,7 @@ int COMM_StateAction(StateMem *sm, int load, int data_only)
          if (s_type[i] != MSG_CC)
             pend_ctl++;
       }
-      xfer_end = now + end_rel;
-      fine_until = now + (fine_rel > 0 ? (uint64_t)fine_rel : 0);
       said = said_b != 0;
-      /* Meet the bus at once: it has not heard from this unit's new past. */
-      limit = now;
    }
    return 1;
 }

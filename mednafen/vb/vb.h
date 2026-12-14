@@ -43,6 +43,9 @@ void VBIRQ_Assert(int source, bool assert);
 
 void VB_ExitLoop(void);
 
+/* End the frame's emulation now, whether or not the VIP's frame is done. */
+void VB_ExitFrame(void);
+
 #ifdef __cplusplus
 }
 #endif

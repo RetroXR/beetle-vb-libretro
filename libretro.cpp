@@ -1973,6 +1973,13 @@ static void CloseGame(void)
 
 extern "C" void VB_ExitLoop(void)
 {
+   /* While linked the link port ends the frame, by emulated time. */
+   if (!COMM_FixedSpan())
+      VB_V810->Exit();
+}
+
+extern "C" void VB_ExitFrame(void)
+{
    VB_V810->Exit();
 }
 
@@ -1985,6 +1992,8 @@ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
    VBINPUT_Frame();
 
    VIP_StartFrame(espec);
+
+   COMM_FrameStart(VB_V810->v810_timestamp);
 
    v810_timestamp = VB_V810->Run(EventHandler);
 
@@ -2016,6 +2025,8 @@ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
    RebaseTS(v810_timestamp);
 
    VB_V810->ResetTS(0);
+
+   COMM_FrameEnd();
 }
 
 /* Entries of a resampler's buffer a frame leaves behind once its samples are

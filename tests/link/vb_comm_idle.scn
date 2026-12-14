@@ -1,0 +1,19 @@
+# Two Virtual Boys cabled at their communication ports, running Mario Clash,
+# which does not use the port: an idle link. Each console advances its port
+# through every frame on the fixed span (397824 cycles at 20 MHz) and
+# announces its COMCNT line to the other when the cable goes in. The cable is
+# pulled and plugged back in, then console 1 is reset.
+#
+# make -C samples/link/harness proof PROOF=/abs/tests/link/vb_comm_idle.scn \
+#    BIND='vb=/abs/mednafen_vb_libretro.so marioclash=/abs/marioclash.vb'
+console 0 core=vb rom=marioclash
+console 1 core=vb rom=marioclash
+0 cable 0:0 1:0
+200 checkpoint boot
+300 save mid
+300 checkpoint mid
+400 uncable 0:0
+460 cable 0:0 1:0
+520 reset 1
+640 checkpoint last
+700 end

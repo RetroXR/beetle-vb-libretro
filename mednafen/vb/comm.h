@@ -32,6 +32,15 @@ v810_timestamp_t COMM_Update(const v810_timestamp_t timestamp);
 /* The CPU's timestamp is about to go back to zero, having reached `timestamp`. */
 void COMM_ResetTS(const v810_timestamp_t timestamp);
 
+/* While the port is attached every retro_run is a fixed span, which the port
+ * ends (VB_ExitFrame); the VIP's frame start does not. */
+bool COMM_FixedSpan(void);
+
+/* Around the emulation of one retro_run: the frame-start advance, with the
+ * CPU's timestamp as it stands, and the frame-end publish. */
+void COMM_FrameStart(const v810_timestamp_t timestamp);
+void COMM_FrameEnd(void);
+
 int COMM_StateAction(StateMem *sm, int load, int data_only);
 
 #ifdef __cplusplus
