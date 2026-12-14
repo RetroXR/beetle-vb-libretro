@@ -268,7 +268,7 @@ static void send_msg(uint8 type, uint8 flags, uint8 data, uint8 cc, uint64_t tic
    msg[1] = flags;
    msg[2] = data;
    msg[3] = cc;
-   link_if->send(link_port, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+   link_if->send_msg(link_port, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 static void say_cc(bool again)
@@ -440,7 +440,7 @@ static void pump(void)
    unsigned from;
    size_t len = sizeof(buf);
 
-   while (link_if->recv(link_port, &tick, &from, buf, &len))
+   while (link_if->recv_msg(link_port, &tick, &from, buf, &len))
    {
       if (len == MSG_SIZE && buf[0] >= MSG_CC && buf[0] <= MSG_REPLY)
       {
