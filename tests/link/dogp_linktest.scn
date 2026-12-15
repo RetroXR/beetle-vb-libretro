@@ -1,0 +1,51 @@
+# Two Virtual Boys run DogP's Virtual Boy Link Cable Test v1.0 (see
+# README.md), cabled. Binds `vb`, the core, and `linktest`, linktest.VB.
+#
+# Both pass the alignment screen; console 0 chooses Master (left pad up) and
+# console 1 stays Remote. Console 1 starts first, waiting on the external
+# clock, then console 0 starts clocking 0x5A to it, and each counts a success
+# whenever the byte it got back is 0x5A. Console 1 then pulls COMCNT low
+# (right pad down) and lets it go again (right pad up).
+#
+# The expect lines read the test's own screen, its BG map 0 in the VIP's
+# display RAM at 0x20000, one 16-bit cell per character, 0x780 + ASCII:
+# - 132908 is console 0's COMCNT "read:", 132780 console 1's "write:".
+# - 133536/133538 are the two digits of "Rx Byte", 133806-133810 the last
+#   three of "Success Count", 133936/133938 the last two of "Error Count".
+# Rx reads 00 before a byte moves and 5A, which only the other console sends,
+# after; console 0 reads COMCNT 0 only while console 1 holds it low.
+console 0 core=vb rom=linktest
+console 1 core=vb rom=linktest
+input 0 0 dogp_linktest_c0.inp
+input 1 0 dogp_linktest_c1.inp
+0 cable 0:0 1:0
+230 checkpoint ready
+230 expect 0 addr 133536 176
+230 expect 1 addr 133536 176
+357 save mid
+357 checkpoint in_flight
+600 checkpoint running
+600 expect 0 addr 133536 181
+600 expect 0 addr 133538 193
+600 expect 1 addr 133536 181
+600 expect 1 addr 133538 193
+600 expect 0 addr 133806 180
+600 expect 0 addr 133808 178
+600 expect 0 addr 133810 184
+600 expect 1 addr 133806 180
+600 expect 1 addr 133808 178
+600 expect 1 addr 133810 185
+600 expect 0 addr 133936 176
+600 expect 0 addr 133938 176
+600 expect 1 addr 133936 176
+600 expect 1 addr 133938 176
+600 expect 0 addr 132908 177
+690 checkpoint comcnt_low
+690 expect 1 addr 132780 176
+690 expect 0 addr 132908 176
+760 expect 0 addr 132908 177
+800 uncable 0:0
+860 cable 0:0 1:0
+920 reset 1
+1100 checkpoint last
+1100 end

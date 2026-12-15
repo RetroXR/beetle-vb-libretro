@@ -1,0 +1,42 @@
+# Two Virtual Boys play Mario's Tennis against each other over the link
+# cable, with M.K.'s multiplayer patch v1 (see README.md). Binds `vb`, the
+# core, and `tennis`, the patched game.
+#
+# Both pass the notice, alignment and AUTOMATIC PAUSE screens. Console 1
+# presses START on the title 13 frames after console 0, as two people would:
+# pressed on the same instruction, both consoles clock their first byte at
+# once and neither hears the other. Console 0 then drives the shared menu:
+# LEVEL to HARD, then the character row, where it takes Mario and console 1
+# moves to Yoshi and takes him. In the match each keeps swinging.
+#
+# Work RAM 8350 is the LEVEL cursor, 10212 the second player's character
+# (1 Luigi, 3 Yoshi) and 8620 Mario's points in the game (2 is 30).
+# - 1090/1200: console 1's LEVEL goes from EASY to HARD, which only console
+#   0 pressed.
+# - 1600: console 0 holds Yoshi as its opponent, which only console 1 chose.
+# - 2900: both consoles count Mario at 30, each from the other's swings as
+#   they crossed the cable.
+# The save comes while console 0 signals on COMCNT and console 1 has not yet
+# answered, so its pulses are in flight; every expect line is after it.
+console 0 core=vb rom=tennis
+console 1 core=vb rom=tennis
+input 0 0 marios_tennis_mp_c0.inp
+input 1 0 marios_tennis_mp_c1.inp
+0 cable 0:0 1:0
+1026 save mid
+1026 checkpoint in_flight
+1090 expect 1 system 8350 0
+1200 checkpoint level
+1200 expect 1 system 8350 2
+1200 expect 0 system 8350 2
+1600 checkpoint versus
+1600 expect 0 system 10212 3
+1600 expect 1 system 10212 3
+2900 checkpoint thirty
+2900 expect 0 system 8620 2
+2900 expect 1 system 8620 2
+3000 uncable 0:0
+3060 cable 0:0 1:0
+3150 reset 1
+3300 checkpoint last
+3300 end
