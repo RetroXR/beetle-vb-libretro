@@ -2420,6 +2420,32 @@ bool retro_load_game(const struct retro_game_info *info)
 
    MDFN_LoadGameCheats(NULL);
 
+   {
+      /* Work RAM and the VIP's display RAM, at their V810 addresses, for the
+       * frontend's tools (cheats, achievements, a test harness) */
+      struct retro_memory_descriptor descs[2];
+      struct retro_memory_map mmaps;
+      unsigned n = 0;
+
+      memset(descs, 0, sizeof(descs));
+      descs[n].flags = RETRO_MEMDESC_SYSTEM_RAM;
+      descs[n].ptr   = WRAM;
+      descs[n].start = 0x05000000;
+      descs[n].len   = 0x10000;
+      n++;
+#ifndef MSB_FIRST
+      /* Held as 16-bit words, so in address order only on a little-endian host */
+      descs[n].flags = RETRO_MEMDESC_VIDEO_RAM;
+      descs[n].ptr   = VIP_DRAM();
+      descs[n].start = 0x00020000;
+      descs[n].len   = 0x20000;
+      n++;
+#endif
+      mmaps.descriptors     = descs;
+      mmaps.num_descriptors = n;
+      environ_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &mmaps);
+   }
+
 #ifdef WANT_16BPP
    pix_fmt.bpp        = 16;
 #else

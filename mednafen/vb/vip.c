@@ -378,6 +378,12 @@ static void CheckIRQ(void)
 }
 
 
+/* The display RAM, 0x00020000-0x0003FFFF: characters and BG maps */
+uint8 *VIP_DRAM(void)
+{
+   return (uint8 *)DRAM;
+}
+
 bool VIP_Init(void)
 {
    InstantDisplayHack = false;

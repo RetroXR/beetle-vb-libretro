@@ -41,6 +41,7 @@ enum
 };
 
 bool VIP_Init(void) MDFN_COLD;
+uint8 *VIP_DRAM(void);
 void VIP_Power(void) MDFN_COLD;
 
 void VIP_SetInstantDisplayHack(bool);
