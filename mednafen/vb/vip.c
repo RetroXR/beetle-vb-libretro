@@ -1535,11 +1535,11 @@ int VIP_StateAction(StateMem *sm, int load, int data_only)
          ColumnCounter = 1000;
 
       /* DrawingBlock indexes the framebuffer via FB[..] + DrawingBlock * 2
-       * and only ever holds 0..27 in normal operation (it is reset when it
-       * reaches 28). An out-of-range value from a savestate would move the
-       * 384-pixel column store past the end of FB. SB_Latch shadows it and
-       * is left-shifted by 8 when read back, so clamp it the same way. */
-      if(DrawingBlock >= 28)
+       * while drawing, 0..27, and stands at 28 once a frame is drawn, until
+       * the next one starts. An out-of-range value from a savestate would
+       * move the 384-pixel column store past the end of FB. SB_Latch shadows
+       * it and is left-shifted by 8 when read back, so it is clamped too. */
+      if(DrawingBlock > 28)
          DrawingBlock = 0;
 
       if(SB_Latch < 0 || SB_Latch >= 28)
